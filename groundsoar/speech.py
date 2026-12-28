@@ -34,19 +34,37 @@ class Engine:
         # Other programs on this PC can reach a local port, so require a random key.
         self.key = secrets.token_urlsafe(24)
         self.proc: subprocess.Popen | None = None
+        self.on = ""          # "graphics card" or "processor"
+        self.closed = False
+        self.errors = 0       # in a row, from an engine that is still running
+        self._starting = threading.Lock()
 
     def start(self) -> None:
+        """Use the NVIDIA card, or the processor when there is none. Many laptops switch the card off on battery."""
+        with self._starting:
+            if self.closed or (self.proc and self.proc.poll() is None):
+                return
+            try:
+                self._launch("graphics card")
+            except RuntimeError:
+                self._kill()
+                self._launch("processor", "--device", "cpu")
+            self.errors = 0
+            print("speech engine: using the", self.on, flush=True)
+
+    def _launch(self, on: str, *extra: str) -> None:
         import os
         exe = config.RUNTIME / "cuda" / "nemo-speech.exe"
         model = config.RUNTIME / "models" / MODEL
         for f in (exe, model):
             if not f.exists():
                 raise FileNotFoundError(f"The speech engine is missing: {f}")
-        log = open(config.ROOT / "speech-engine.log", "w", encoding="utf-8")
+        # Keep the reason the card couldn't be used above the processor's own lines.
+        log = open(config.ROOT / "speech-engine.log", "a" if extra else "w", encoding="utf-8")
         # 160 ms chunks: the 80 ms setting returns empty text in this engine version (0.4.0, CUDA).
         self.proc = subprocess.Popen(
             [str(exe), "serve", "--asr-model", str(model), "--port", str(self.port), "--no-ui",
-             "--threads", "12", "--asr.streaming.rnnt_right_context", "1"],
+             "--threads", "12", "--asr.streaming.rnnt_right_context", "1", *extra],
             stdout=log, stderr=log, env={**os.environ, "NEMO_SPEECH_HTTP_API_KEY": self.key},
             creationflags=subprocess.CREATE_NO_WINDOW)
         _kill_with_parent(self.proc)
@@ -57,16 +75,32 @@ class Engine:
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{self.port}/ready", timeout=1).close()
                 if self.proc.poll() is None:
+                    self.on = on
                     return
             except OSError:
                 time.sleep(0.1)
         raise RuntimeError("The speech engine did not start within a minute. See speech-engine.log.")
 
     def stop(self) -> None:
+        self.closed = True
+        self._kill()
+
+    def _kill(self) -> None:
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
+            self.proc.wait(5)
+
+    def failed(self) -> None:
+        """It answered with an error. Twice in a row may mean the card went away under it, so start afresh."""
+        self.errors += 1
+        if self.errors >= 2 and not self.closed:
+            self.errors = 0
+            self._kill()
 
     async def connect(self):
+        if self.proc and self.proc.poll() is not None and not self.closed:  # e.g. the card went off during sleep
+            print("speech engine: stopped, starting it again", flush=True)
+            await asyncio.to_thread(self.start)
         ws = await websockets.connect(
             f"ws://127.0.0.1:{self.port}/v1/audio/transcriptions/realtime",
             additional_headers={"Authorization": f"Bearer {self.key}"}, compression=None, proxy=None)
@@ -227,17 +261,20 @@ class Listener:
                     pre.append(pcm)
                     if not speech:
                         continue
-                    ws = await spare
-                    if ws.state.name != "OPEN":
+                    try:
+                        ws = await spare
+                    except (OSError, websockets.ConnectionClosed):
+                        ws = None
+                    if ws is None or ws.state.name != "OPEN":
                         ws = await self._open()
                     spare = asyncio.ensure_future(self._open())
                     utt = _Utterance(ws, self, self.dictating)
                     self.on_speech()
                     for p in pre:
-                        await utt.send(p, at, True)
+                        utt = await self._send(utt, p, at, True)
                     pre.clear()
                     continue
-                await utt.send(pcm, at, speech)
+                utt = await self._send(utt, pcm, at, speech)
                 if speech:
                     utt.hinted = False
                 elif not utt.hinted and utt.text and at - utt.last_voice_at > 0.14:
@@ -253,6 +290,22 @@ class Listener:
         finally:
             spare.cancel()
 
+    async def _send(self, utt: "_Utterance", *frame) -> "_Utterance":
+        """If the engine went away before any words came back, repeat what was said to a new one."""
+        try:
+            await utt.send(*frame)
+            return utt
+        except websockets.ConnectionClosed:
+            if utt.text or utt.repeated:
+                raise
+            print("speech: repeating the start to a new connection", flush=True)
+            utt.reader.cancel()
+            new = _Utterance(await self._open(), self, utt.dictating)
+            new.repeated = True
+            for f in utt.heard:
+                await new.send(*f)
+            return new
+
     async def _finish(self, utt: "_Utterance") -> None:
         await utt.finish()
         utt.deliver()
@@ -267,7 +320,8 @@ class _Utterance:
         self.processed = 0.0
         self.speech_end = 0.0
         self.last_voice_at = self.last_text_at = self.started = time.perf_counter()
-        self.delivered = self.hinted = False
+        self.delivered = self.hinted = self.repeated = False
+        self.heard: list[tuple] = []  # kept only until the first words come back
         self.done = asyncio.Event()
         self.reader = asyncio.ensure_future(self._read())
 
@@ -280,6 +334,7 @@ class _Utterance:
                 if kind.endswith("transcription.delta") and m["delta"]:
                     self._grow(self.text + m["delta"])
                 elif kind.endswith("transcription.completed"):
+                    self.owner.engine.errors = 0
                     final = m.get("transcript", "").strip()
                     if self.delivered and final != self.text.strip():
                         print("speech: words arrived too late to use:", len(final) - len(self.text.strip()), "characters")
@@ -287,7 +342,8 @@ class _Utterance:
                         self._grow(final)
                     return
                 elif kind == "error":
-                    print("speech engine:", m.get("message") or m)
+                    print("speech engine:", m.get("message") or m, flush=True)
+                    self.owner.engine.failed()
                     return
         except websockets.ConnectionClosed:
             pass
@@ -298,9 +354,12 @@ class _Utterance:
         text = text.lstrip()
         if len(text) > len(self.text) and not self.delivered:
             self.text, self.last_text_at = text, time.perf_counter()
+            self.heard.clear()
             self.owner.on_text(text, self.dictating)
 
     async def send(self, pcm: bytes, at: float, speech: bool) -> None:
+        if not self.text:
+            self.heard.append((pcm, at, speech))
         if speech:
             self.loudest = max(self.loudest, loudness(np.frombuffer(pcm, np.int16)))
         await self.ws.send(self.owner.boost_volume(pcm, speech))

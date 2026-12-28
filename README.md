@@ -2,6 +2,7 @@
 
 Talk to your PC and it does the work: it sees the screen, clicks, types and opens things.
 Speech is turned into text on this PC by NVIDIA's Nemotron streaming model, so words appear as you say them.
+Many laptops switch their NVIDIA card off on battery. Speech then runs on the processor by itself, with no setting to change.
 
 ![The bar in each of its states](preview.png)
 
