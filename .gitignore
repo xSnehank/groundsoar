@@ -1,0 +1,8 @@
+.venv/
+runtime/
+__pycache__/
+*.log
+*.tmp
+
+# Your own settings
+config.json
