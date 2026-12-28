@@ -75,7 +75,9 @@ class Engine:
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{self.port}/ready", timeout=1).close()
                 if self.proc.poll() is None:
-                    self.on = on
+                    # The processor-only engine starts happily without a card, so go by what it says it is using.
+                    said = (config.ROOT / "speech-engine.log").read_text(encoding="utf-8", errors="replace")
+                    self.on = "processor" if "backend=CPU" in said else on
                     return
             except OSError:
                 time.sleep(0.1)
