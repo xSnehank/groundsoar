@@ -8,11 +8,17 @@ Many laptops switch their NVIDIA card off on battery. Speech then runs on the pr
 
 ## Set up
 
-You need Windows 11, an NVIDIA graphics card, Python 3 (tested with 3.15), and Claude Code installed and signed in. Two parts are too big for this repository:
+You need Windows 11, Python 3 (tested with 3.15), and Claude Code installed and signed in. An NVIDIA graphics card is recommended for
+slightly faster speech, but not needed: speech also runs on the processor.
 
-1. Download `nemo-speech-0.4.0-windows-x86_64-cuda.zip` from
+Two parts aren't in this repository:
+
+1. Download the speech engine, `nemo-speech-0.4.0-windows-x86_64-cpu.zip` (7 MB), from
    [NVIDIA's releases](https://github.com/NVIDIA/NeMo-Speech.cpp/releases/tag/v0.4.0) and put the files from its `bin` folder in
-   `runtime\cuda`, so that `runtime\cuda\nemo-speech.exe` exists.
+   `runtime\cuda`, so that `runtime\cuda\nemo-speech.exe` exists. The folder has that name with or without a graphics card.
+
+   Optional, if you have an NVIDIA card: download `nemo-speech-0.4.0-windows-x86_64-cuda.zip` (544 MB) instead and put its files in the
+   same place. It uses the card when it is on, and the processor when it is off.
 2. Download `nemotron-speech-streaming-en-0.6b.q8_0.gguf` from
    [NVIDIA's model page](https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b/tree/main) into `runtime\models`.
 
