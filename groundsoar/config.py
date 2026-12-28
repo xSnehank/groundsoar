@@ -8,7 +8,7 @@ RUNTIME = ROOT / "runtime"
 FILE = ROOT / "config.json"
 
 DEFAULTS = {
-    "model": "haiku",              # haiku is quickest; sonnet and opus are more careful
+    "model": "auto",               # auto picks for each request; or always haiku, sonnet or opus
     "bar": None,                   # where the bar was last dragged to
     "microphone": None,            # None = Windows default, or part of a device name
     "listen_hotkey": "ctrl+alt+space",

@@ -30,7 +30,7 @@ p.end()
 base = im.copy(); p = QPainter(im)
 for i, (s, m, sub, ques) in enumerate(states):
     for col in range(3):
-        c = ui.Capsule(); c.live = s in ("listening", "dictating", "thinking", "confirm"); c.still = True
+        c = ui.Capsule(); c.set_brain("auto"); c.used = (None, "sonnet", "opus")[col]; c.live = s in ("listening", "dictating", "thinking", "confirm"); c.still = True
         c.set(s, m, sub, ques); c.still = False; c.level = c._shown = 0.5; c.phase = 0.9 + 0.12 * col
         ox, oy = col * W, (i + 1) * ROW - c.TALL + 6
         b = c.body(); x, y, w, h = (round(v * K) for v in ((ox + b.x()), (oy + b.y()), b.width(), b.height()))
@@ -52,7 +52,7 @@ for col in range(3):
     x, y, w, h = (round(v * K) for v in (ox + b.x(), oy + b.y(), b.width(), b.height()))
     px = np.frombuffer(base.constBits(), np.uint8).reshape(base.height(), -1, 4)[y:y + h, max(x, 0):x + w, :3]
     a.glass = glass(px.copy(), a.R * K, K); a.render(p, QPoint(ox, oy), renderFlags=QWidget.RenderFlag(0)); a.hide()
-    c = ui.Capsule(); c.live = col == 1; c.still = True; c.set("listening" if col == 1 else "muted", "Listening" if col == 1 else "Microphone off", "x")
+    c = ui.Capsule(); c.set_brain("auto"); c.used = "sonnet"; c.live = col == 1; c.still = True; c.set("listening" if col == 1 else "muted", "Listening" if col == 1 else "Microphone off", "x")
     if col != 1: c._fold()
     if col == 2: c._pick(True)
     b = c.body(); ox, oy = col * W, ROW * len(states) + 250

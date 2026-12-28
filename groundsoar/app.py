@@ -359,6 +359,9 @@ class App(QObject):
             self.request = text
             self.panel.let_through(True)
             bar.set("thinking", text, "Looking at your screen")
+        elif e == "model":
+            print("model:", d["key"], flush=True)
+            bar.used = d["key"]                # the bar says which one Auto chose
         elif e == "thinking":
             bar.set("thinking", self.request, "Looking at your screen")
         elif e == "acting":

@@ -7,7 +7,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
-from . import commands, safety, win
+from . import commands, router, safety, win
 from .brain import Brain, BrainError, Interrupted
 from .screen import Screen, View
 
@@ -24,7 +24,7 @@ class Failed(Exception):
 
 class Agent:
     """emit(event, **data) reports to the interface. Events: heard, thinking, acting, confirm, confirmed,
-    aim, say, point, answer, dismiss, idle, dictate, error, timing."""
+    aim, say, point, answer, dismiss, model, idle, dictate, error, timing."""
 
     def __init__(self, cfg: dict, emit, screen: Screen | None = None, brain: Brain | None = None, hands=win):
         self.cfg, self.emit, self.hands = cfg, emit, hands
@@ -34,7 +34,8 @@ class Agent:
         self.jobs: queue.Queue = queue.Queue()
         self.busy = False
         self.showing = False                # an answer is on screen until they dismiss it
-        self._writing = self._unwanted = False
+        self._mine = False                  # the request under way has started writing an answer
+        self._unwanted = False              # and they closed it
         self._cancel = threading.Event()
         self._steer: str | None = None
         self._answer: bool | None = None
@@ -43,6 +44,7 @@ class Agent:
         self._peek: tuple[float, Future] | None = None
         self._peek_pool = ThreadPoolExecutor(1, "peek")
         self._history: list[str] = []
+        self._last_pick: tuple[float, str] | None = None
         self._lock = threading.Lock()
         threading.Thread(target=self._loop, daemon=True, name="agent").start()
 
@@ -117,6 +119,10 @@ class Agent:
                         message = self._task(text, voice_end) or ""
                     except Interrupted:
                         message = ""
+                    except Stopped:
+                        if not self._unwanted:
+                            raise
+                        message = ""                 # they closed the answer; nothing more to say
                     # Anything said during the last moments of a task becomes the next request.
                     with self._lock:
                         text, self._steer = self._steer, None
@@ -158,9 +164,18 @@ class Agent:
                 return v
         return self.screen.look()
 
+    def _use(self, model: str) -> None:
+        if self.brain.auto:
+            model = self.brain.use(model)
+            if not self._last_pick or self._last_pick[1] != model or not self._told:
+                self.emit("model", key=model)
+            self._told, self._last_pick = True, (time.monotonic(), model)
+
     def _task(self, text: str, voice_end: float) -> str | None:
         self.hands.last_agent_pos = None
-        self._cancel.clear()
+        with self._lock:
+            self._mine = self._unwanted = False
+            self._cancel.clear()
         quick = self._local(text)
         if quick:
             if quick["a"] == "dictate":
@@ -185,12 +200,15 @@ class Agent:
             msg = today + msg
             if self._history:
                 msg = "Earlier today, for context only:\n" + "\n".join(self._history[-5:]) + "\n\n" + msg
-        original, acted = text, False
-        for _ in range(self.cfg["max_steps"]):
-            self._writing = self._unwanted = False
+        self._told = False
+        last = self._last_pick
+        self._use(router.pick(text, last[1] if last and time.monotonic() - last[0] < 180 else None))
+        original, acted, bad, picture = text, False, 0, view.jpeg
+        for step in range(self.cfg["max_steps"]):
             results, final, stats = [], None, {}
             try:
-                for i, act in enumerate(self.brain.ask(f"{msg}\n\n{view.describe()}", view.jpeg, self._halted, stats)):
+                turn = self.brain.ask(f"{msg}\n\n{view.describe()}", picture, self._halted, stats)
+                for i, act in enumerate(turn):
                     if final is not None or (results and results[-1].startswith("FAILED")):
                         continue  # don't build on something that didn't happen
                     if self._halted():
@@ -199,7 +217,7 @@ class Agent:
                         if not any(r.startswith("FAILED") for r in results):
                             self._show(act["text"], partial=True)
                         continue
-                    if act["a"] in ("answer", "done", "ask", "ignore"):
+                    if act["a"] in ("answer", "done", "ask", "ignore", "harder"):
                         final = act
                         continue
                     try:
@@ -210,15 +228,29 @@ class Agent:
                     if not acted:
                         acted = True
                         self.emit("timing", kind="first action", ms=(time.perf_counter() - voice_end) * 1000, **stats)
+                turn.close()                         # stops the model too, if we left early
             except Interrupted:
                 pass
+            except BrainError as e:
+                if results or not self.brain.step_down():
+                    raise
+                print("brain:", str(e)[:160], flush=True)
+                self._use(self.brain.want)
+                continue
             self._check()
+            if final is not None and final["a"] == "harder":
+                if self.brain.auto and not results and self._steer is None and self.brain.want != self.brain.best:
+                    self._use(router.step_up(self.brain.want))
+                    msg, picture = f'You are the stronger model now. Deal with the request yourself: "{original}"', None
+                    continue                    # it has already seen this screen
+                final = None
             if self._steer is not None:
                 with self._lock:
                     said, self._steer = self._steer, None
                 msg = (f'Done so far: {"; ".join(results) or "nothing"}.\nWhile you were working they said: "{said}". '
                        "Follow this now; it changes or adds to the request.")
                 original += f'; then "{said}"'
+                self._use(router.stronger(self.brain.want, router.pick(said)) if self.brain.auto else "")
             elif final is not None and not any(r.startswith("FAILED") for r in results):
                 note = str(final.get("text") or "").strip()
                 if final["a"] == "ignore":
@@ -232,20 +264,27 @@ class Agent:
             else:
                 msg = "\n".join(results) if results else "You sent no usable action. Reply with JSON action lines."
                 msg += "\nThis is the screen now. Continue, or finish with done."
+                bad += not results or any(r.startswith("FAILED") and "they said no" not in r for r in results)
+                if self.brain.auto and (bad >= 2 or step == 5):  # going badly, or longer than it sounded
+                    bad = 0
+                    self._use(router.step_up(self.brain.want))
             self.emit("thinking")
             self.screen.settle(cancelled=self._cancel.is_set)
             view = self.screen.look()
+            picture = view.jpeg
         return "I stopped because this was taking too many steps. Tell me how to carry on."
 
     def dismiss(self) -> None:
-        if self._writing:                   # closed before it was finished: don't bring it back with the next word
-            self._unwanted = True
+        with self._lock:
+            if self.busy and self._mine:    # closed before it was finished: stop writing it, and don't bring it back
+                self._unwanted, self._steer = True, None
+                self._cancel.set()
         self.showing = False
 
     def _show(self, text: str, partial=False) -> None:
-        self._writing = partial
         if self._unwanted:
             return
+        self._mine = True
         self.showing = True
         self.emit("answer", text=text, partial=partial)
 

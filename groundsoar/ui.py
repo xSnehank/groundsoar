@@ -53,7 +53,8 @@ def hide_from_capture(w: QWidget) -> None:
     user32.SetWindowDisplayAffinity(ctypes.c_void_p(int(w.winId())), 0x11)
 
 
-MODELS = {"haiku": ("Haiku", "Quickest"), "sonnet": ("Sonnet", "More careful"),
+MODELS = {"auto": ("Auto", "Picks the right one for each request"),
+          "haiku": ("Haiku", "Quickest"), "sonnet": ("Sonnet", "More careful"),
           "opus": ("Opus", "Most capable, and uses your plan fastest")}
 
 
@@ -301,7 +302,7 @@ class Capsule(Glass):
         super().__init__(self.W, self.TALL)
         self.state, self.main, self.sub = "starting", "Getting ready", ""
         self.question = ""
-        self.brain = "haiku"
+        self.brain, self.used = "haiku", None
         self.lines: list[tuple[str, bool]] = []
         self.spot = (0.0, 0.0)     # middle of the bar, and its fixed edge (bottom, or top when it grows down)
         self.fold = QTimer(self, singleShot=True, timeout=self._fold)
@@ -427,9 +428,16 @@ class Capsule(Glass):
         chip = ["model"] if self.sub or self.folded else []   # not while your words are on show
         return chip + (["mic"] if self.live else ["dictate", "mic"])
 
+    def _model_name(self, kind: str) -> str:
+        if kind != "model":
+            return MODELS[kind][0]
+        name = MODELS[self.brain][0]
+        roomy = self.state in ("listening", "muted")   # messages about trouble need the space
+        return f"{name}: {MODELS[self.used][0]}" if self.brain == "auto" and self.used and roomy else name
+
     def _key_width(self, kind: str) -> int:
         if kind == "model" or kind in MODELS:
-            name = MODELS[self.brain if kind == "model" else kind][0]
+            name = self._model_name(kind)
             return math.ceil(QFontMetricsF(font(12, QFont.Weight.DemiBold)).horizontalAdvance(name)) + (24 if kind == "model" else 22)
         return {"yes": 54, "no": 54}.get(kind, self.KEY)
 
@@ -469,7 +477,7 @@ class Capsule(Glass):
         self.update()
 
     def set_brain(self, key: str) -> None:
-        self.brain = key if key in MODELS else "haiku"
+        self.brain, self.used = key if key in MODELS else "haiku", None
         self._lay_out()
         self._wake()
         self.update()
@@ -542,7 +550,7 @@ class Capsule(Glass):
             p.setPen(INK if chosen else PEARL)
             p.setFont(font(12, QFont.Weight.DemiBold))
             p.drawText(r.adjusted(0, 0, -7, 0) if kind == "model" else r, Qt.AlignmentFlag.AlignCenter,
-                       MODELS[self.brain if kind == "model" else kind][0])
+                       self._model_name(kind))
             if kind == "model":                # a small arrow: there is a choice here
                 x, y = r.right() - 10, r.center().y()
                 p.setPen(QPen(MIST, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))

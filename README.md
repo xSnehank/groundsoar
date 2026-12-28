@@ -19,7 +19,19 @@ You need Windows 11, an NVIDIA graphics card, Python 3 (tested with 3.15), and C
 
 Double-click `Groundsoar.cmd`. The bar appears at the bottom of the screen with the microphone off.
 After a few seconds it shrinks to three streaks and two buttons. Jade means the microphone is on, amber means it needs you.
-Drag the bar anywhere; it opens there next time. Click the model name on it to switch between Haiku, Sonnet and Opus.
+Drag the bar anywhere; it opens there next time. Click the model name on it to choose Auto, Haiku, Sonnet or Opus.
+
+Auto picks a model for each request, and the bar shows which one it used last:
+
+| Request | Model |
+| --- | --- |
+| Opening, clicking, typing, finding things on screen | Haiku |
+| Questions, reading, writing, tasks of a few steps | Sonnet |
+| Comparing, analysing, planning, code, long tasks | Opus |
+
+The choice is made from your words on this PC, so it adds no wait. Short follow-ups stay with the same model. If a task goes badly it
+moves up a model, and if a model can't answer, perhaps because its limit is used up, it uses the next one down for half an hour.
+The rules are in `groundsoar/router.py`.
 
 Ask a question and the answer opens in a window attached to the bar. It stays until you say "okay" or "go away", or press its x.
 Scroll it with the mouse wheel if it is long.
@@ -82,5 +94,5 @@ The speech engine is Apache 2.0. The speech model is under the NVIDIA Open Model
 
 ## Tests
 
-`python -m unittest discover tests` checks the rules. `tests/sim_app.py` and `tests/sim_agent.py` run everything
+`python -m unittest discover tests` checks the rules, the choice of model and interruptions. `tests/sim_app.py` and `tests/sim_agent.py` run everything
 against a pretend desktop; they use a little of your Claude plan.
