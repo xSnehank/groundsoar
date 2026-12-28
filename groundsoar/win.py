@@ -200,6 +200,11 @@ def type_text(text: str, cancelled=lambda: False) -> None:
 
 # ---------------------------------------------------------------- clipboard
 
+def copies() -> int:
+    """Goes up whenever anything is copied. Says nothing about what."""
+    return user32.GetClipboardSequenceNumber()
+
+
 def _open_clipboard() -> bool:
     for _ in range(10):
         if user32.OpenClipboard(None):
@@ -453,3 +458,42 @@ def game_in_front() -> bool:
     """A full-screen 3D program. Synthetic input there can trip anti-cheat systems."""
     state = C.c_int()
     return C.windll.shell32.SHQueryUserNotificationState(C.byref(state)) == 0 and state.value == 3
+
+
+# ---------------------------------------------------------------- starting with Windows
+
+def ask(title: str, text: str, question: bool = True) -> bool:
+    """A plain Windows message in front of everything. True when they press Yes."""
+    icon, front = 0x20 if question else 0x30, 0x10000 | 0x40000
+    return user32.MessageBoxW(None, text, title, (4 if question else 0) | icon | front) == 6
+
+
+def _startup_link() -> str:
+    return os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs\Startup\Groundsoar.lnk")
+
+
+def starts_with_windows() -> bool:
+    return os.path.exists(_startup_link())
+
+
+def start_with_windows(on: bool) -> None:
+    """Add or remove a shortcut in the Startup folder. It starts asleep, listening only for the wake phrase."""
+    link = _startup_link()
+    if not on:
+        if os.path.exists(link):
+            os.remove(link)
+        return
+    import comtypes.client
+    from .config import ROOT
+    buf = C.create_unicode_buffer(600)
+    C.windll.kernel32.GetShortPathNameW(str(ROOT), buf, 600)  # long folder names don't fit in a shortcut
+    root = buf.value or str(ROOT)
+    s = comtypes.client.CreateObject("WScript.Shell", dynamic=True).CreateShortcut(link)
+    exe = root + r"\Groundsoar.exe"
+    if os.path.exists(exe):
+        s.TargetPath, s.Arguments = exe, "--asleep"
+    else:
+        s.TargetPath, s.Arguments = root + r"\.venv\Scripts\pythonw.exe", "-m groundsoar --asleep"
+    s.WorkingDirectory = root
+    s.Description = "Waits for the wake phrase"
+    s.Save()

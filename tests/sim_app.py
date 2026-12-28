@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication
 from pretend import Desk, FakeScreen, Hands
 from groundsoar import app as M, config
 config.save = lambda *_: None
-config.FILE = config.ROOT / "no-config-in-tests.json"
+config.FILE = config.ROOT / "no-config-in-tests.json"; config.DEFAULTS["wake"] = False  # sim_wake.py tests that
 d = sys.argv[1]; rng = np.random.default_rng(3); noise = lambda n: rng.normal(0, 25, n).astype(np.int16)
 
 class Mic:

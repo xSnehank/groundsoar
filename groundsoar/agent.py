@@ -1,6 +1,7 @@
 """Decides what happens with each request: do it locally, or look, ask Claude, act, repeat."""
 from __future__ import annotations
 
+import json
 import os
 import queue
 import threading
@@ -12,10 +13,17 @@ from .brain import Brain, BrainError, Interrupted
 from .screen import Screen, View
 
 MEDIA_KEYS = {"volumeup", "volumedown", "volumemute", "playpause", "nexttrack", "prevtrack"}
+SHOWS = {"click", "type", "key", "scroll", "drag", "open", "focus"}  # what should leave a mark on the screen
+ENDS = {"answer", "done", "ask", "ignore", "harder", "stuck"}
+TRIES = 3  # goes at a task that turns out not to have worked, before owning up
 
 
 class Stopped(Exception):
     pass
+
+
+class GaveUp(Exception):
+    """The task could not be done, even after trying again. The person is told what is in the way."""
 
 
 class Failed(Exception):
@@ -23,7 +31,7 @@ class Failed(Exception):
 
 
 class Agent:
-    """emit(event, **data) reports to the interface. Events: heard, thinking, acting, confirm, confirmed,
+    """emit(event, **data) reports to the interface. Events: heard, thinking, acting, checking, confirm, confirmed,
     aim, say, point, answer, dismiss, model, idle, dictate, error, timing."""
 
     def __init__(self, cfg: dict, emit, screen: Screen | None = None, brain: Brain | None = None, hands=win):
@@ -39,6 +47,8 @@ class Agent:
         self._cancel = threading.Event()
         self._steer: str | None = None
         self._answer: bool | None = None
+        self._proving = False               # a simple command is done; only making sure that it worked
+        self._acted_at = 0.0
         self._waiting = threading.Event()   # a yes/no question is on screen
         self._answered = threading.Event()
         self._peek: tuple[float, Future] | None = None
@@ -58,7 +68,7 @@ class Agent:
     def is_quick(self, text: str) -> bool:
         if self._waiting.is_set():  # "yes" gets the full pause, in case "but change the title" follows
             return commands.is_no(text) or commands.is_stop(text)
-        return commands.is_stop(text) or (not self.busy and self._local(text) is not None)
+        return commands.is_stop(text) or ((not self.busy or self._proving) and self._local(text) is not None)
 
     def _local(self, text: str) -> dict | None:
         return commands.parse(text, lambda name: win.can_open(name, self.apps))
@@ -131,7 +141,7 @@ class Agent:
                     voice_end = time.perf_counter()
             except Stopped as e:
                 message = str(e) or "Stopped"
-            except BrainError as e:
+            except (BrainError, GaveUp) as e:
                 self.emit("error", text=str(e))
                 message = None
             except Exception as e:
@@ -176,11 +186,12 @@ class Agent:
         with self._lock:
             self._mine = self._unwanted = False
             self._cancel.clear()
-        quick = self._local(text)
+        quick, tried = self._local(text), ""
         if quick:
             if quick["a"] == "dictate":
                 self.emit("dictate")
                 return None
+            before = self._before(quick)
             self.emit("acting", text=label(quick, None))
             try:
                 note = self._do(quick, View(hwnd=self.hands.foreground() or 0, title=self.hands.title(self.hands.foreground()),
@@ -188,12 +199,16 @@ class Agent:
             except Failed as e:
                 return str(e)
             self.emit("timing", kind="local", ms=(time.perf_counter() - voice_end) * 1000)
-            self._history.append(f'They said "{text}" and it was done.')
-            return note or "Done"
+            if self._worked(quick, note, before):
+                self._history.append(f'They said "{text}" and it was done.')
+                return note or "Done"
+            print("check: no sign that it worked, so looking closer", flush=True)
+            tried = (f"\nThis was already tried for them: {label(quick, None)}. Afterwards nothing on the screen had changed. If you can see that it "
+                     "did work, or there was nothing left to do, finish with done and say so. Otherwise get it done another way.")
 
         self.emit("thinking")
-        view = self._look()
-        msg = f'They said: "{text}"'
+        view = self.screen.look() if tried else self._look()
+        msg = f'They said: "{text}"{tried}'
         today = f"It is {time.strftime('%A %d %B %Y, %H:%M')}.\n"
         if self.brain.fresh_needed():
             self.brain.new_conversation()
@@ -204,8 +219,11 @@ class Agent:
         last = self._last_pick
         self._use(router.pick(text, last[1] if last and time.monotonic() - last[0] < 180 else None))
         original, acted, bad, picture = text, False, 0, view.jpeg
+        checking, tries, pushed, declined = False, 0, False, False
         for step in range(self.cfg["max_steps"]):
             results, final, stats = [], None, {}
+            checked, checking, shows, more = checking, False, False, False
+            last = checked and tries >= TRIES
             try:
                 turn = self.brain.ask(f"{msg}\n\n{view.describe()}", picture, self._halted, stats)
                 for i, act in enumerate(turn):
@@ -217,12 +235,16 @@ class Agent:
                         if not any(r.startswith("FAILED") for r in results):
                             self._show(act["text"], partial=True)
                         continue
-                    if act["a"] in ("answer", "done", "ask", "ignore", "harder"):
+                    if act["a"] in ENDS:
                         final = act
+                        continue
+                    if last:
+                        more = True  # it would try yet again, so it isn't done
                         continue
                     try:
                         note = self._do(act, view, i)
                         results.append(f"ok: {label(act, view)}" + (f" ({note})" if note else ""))
+                        shows = shows or act["a"] in SHOWS and str(act.get("keys", "")).lower() not in MEDIA_KEYS
                     except (Failed, ValueError, KeyError, TypeError, OSError) as e:
                         results.append(f"FAILED: {label(act, view)}: {e}")
                     if not acted:
@@ -236,6 +258,7 @@ class Agent:
                     raise
                 print("brain:", str(e)[:160], flush=True)
                 self._use(self.brain.want)
+                checking = checked
                 continue
             self._check()
             if final is not None and final["a"] == "harder":
@@ -244,13 +267,40 @@ class Agent:
                     msg, picture = f'You are the stronger model now. Deal with the request yourself: "{original}"', None
                     continue                    # it has already seen this screen
                 final = None
+            declined = declined or any("they said no" in r for r in results)
+            if checked and shows and self._steer is None:
+                tries += 1
+                print(f"check: it hadn't worked, tried again ({tries})", flush=True)
+                if self.brain.auto and tries > 1:
+                    self._use(router.step_up(self.brain.want))
             if self._steer is not None:
                 with self._lock:
                     said, self._steer = self._steer, None
                 msg = (f'Done so far: {"; ".join(results) or "nothing"}.\nWhile you were working they said: "{said}". '
                        "Follow this now; it changes or adds to the request.")
+                tries, pushed, declined = 0, False, False
                 original += f'; then "{said}"'
                 self._use(router.stronger(self.brain.want, router.pick(said)) if self.brain.auto else "")
+            elif final is not None and final["a"] == "stuck" and acted and tries < 2 and not pushed and not declined:
+                pushed = checking = True            # one failed go is no reason to give up
+                print("check: gave up early, so asking for another way", flush=True)
+                if self.brain.auto:
+                    self._use(router.step_up(self.brain.want))
+                msg = (f'Not done yet: "{original}". What was found: {final.get("text") or "nothing"}. This is the screen now. Try once more, the same way '
+                       "or another way: something that did nothing the first time often works the second. Never send, post, buy or delete a second time "
+                       "unless the screen shows that the first time failed. Reply stuck only if there is really nothing left to try.")
+            elif last and (more or final is None or final["a"] == "harder") or final is not None and final["a"] == "stuck":
+                note = "" if more else str((final or {}).get("text") or "").strip()  # it hoped the extra go would work
+                self._history.append(f'They asked "{original}". It could not be done. {note}'[:400])
+                raise GaveUp(note or f"I tried {tries + 1} times and it still isn't done")
+            elif final is not None and final["a"] == "done" and shows and not any(r.startswith("FAILED") for r in results):
+                checking = True
+                msg = (f'{"; ".join(results)}.\nThis is the screen after that. Check that the request really happened: "{original}". '
+                       'If you can see that it did, or it is something that leaves no mark on the screen, reply only with done, '
+                       f'with this text if it is right: {json.dumps(final.get("text") or "")}. ')
+                msg += ("If it did not, that was the last try: reply only with stuck." if tries >= TRIES else
+                        "If it did not happen, never reply done: try again now, once more the same way or a different way. If the screen is still loading, wait first. "
+                        "Never send, post, buy or delete a second time unless the screen shows that the first time failed.")
             elif final is not None and not any(r.startswith("FAILED") for r in results):
                 note = str(final.get("text") or "").strip()
                 if final["a"] == "ignore":
@@ -268,11 +318,73 @@ class Agent:
                 if self.brain.auto and (bad >= 2 or step == 5):  # going badly, or longer than it sounded
                     bad = 0
                     self._use(router.step_up(self.brain.want))
-            self.emit("thinking")
-            self.screen.settle(cancelled=self._cancel.is_set)
+            if checking:
+                self.emit("checking")
+                self._cancel.wait(max(0.0, self._acted_at + 0.45 - time.monotonic()))  # what it set off may need a moment to show
+                self.screen.settle(0.5, self._cancel.is_set)
+            else:
+                self.emit("thinking")
+                self.screen.settle(cancelled=self._cancel.is_set)
             view = self.screen.look()
             picture = view.jpeg
         return "I stopped because this was taking too many steps. Tell me how to carry on."
+
+    # ------------------------------------------------------------ did a simple command work?
+
+    def _before(self, act: dict) -> dict:
+        h = self.hands
+        return {"front": h.foreground(), "windows": set(h.top_windows()), "copies": h.copies(),
+                "picture": self.screen.glance() if act["a"] != "open" else None}
+
+    def _worked(self, act: dict, name: str | None, before: dict) -> bool:
+        """Watch for about a second, longer for an app that is slow to open, until there is a sign that it worked."""
+        keys = str(act.get("keys", "")).lower()
+        if keys in MEDIA_KEYS:
+            return True  # nothing to see
+        opening, start, told, again = act["a"] == "open", time.monotonic(), False, False
+        self._proving = True
+        try:
+            while True:
+                self._check()
+                if self._steer is not None:
+                    return True  # they have moved on
+                took = time.monotonic() - start
+                if opening:
+                    if self._opened(name or "", before, took):
+                        return True
+                    if took > 1 and not told:
+                        told = True
+                        self.emit("checking", text=f"Waiting for {(name or 'it').removeprefix('Opened ')} to open")
+                    if took > 6:
+                        return False
+                elif keys == "ctrl+c":
+                    if self.hands.copies() != before["copies"]:
+                        return True
+                    if took > 0.6 and not again:  # safe to repeat, unlike paste or undo
+                        again = True
+                        self.hands.press(keys)
+                    if took > 1.2:
+                        return False
+                elif self.screen.changed(before["picture"]):
+                    return True
+                elif took > 1:
+                    return False
+                self._cancel.wait(0.06)
+        finally:
+            self._proving = False
+
+    def _opened(self, note: str, before: dict, took: float) -> bool:
+        h, name = self.hands, note.removeprefix("Opened ").lower()
+        alike = lambda w: bool(name) and (name in h.title(w).lower() or name in h.exe_of(w).lower())
+        front = h.foreground()
+        new = [w for w in h.top_windows() if w not in before["windows"]]
+        if front and (front in new or alike(front)):
+            return True
+        if took > 0.5:  # it is there, but behind something
+            for w in new + [w for w in before["windows"] if alike(w)]:
+                if h.title(w) and h.focus(w):
+                    return True
+        return False
 
     def dismiss(self) -> None:
         with self._lock:
@@ -390,8 +502,10 @@ class Agent:
             while time.monotonic() < end and self.hands.foreground() == fg and not self._cancel.is_set():
                 time.sleep(0.03)
             if self.hands.foreground() == fg:
+                self._acted_at = time.monotonic()
                 return f"asked Windows to open {name}, but no new window is in front yet"
             self.screen.settle(0.8, self._cancel.is_set)
+        self._acted_at = time.monotonic()
         time.sleep(0.03)
         return None
 

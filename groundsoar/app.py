@@ -12,7 +12,7 @@ import time
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
-from . import config, safety, speech, ui, win
+from . import config, safety, speech, ui, wake, win
 from .cursor import Cursor
 from .agent import Agent
 from .commands import is_stop
@@ -107,7 +107,7 @@ class App(QObject):
     event = Signal(str, dict)
 
     def __init__(self, qt: QApplication, screen=None, hands=win, microphone=speech.Microphone, keys=Keys,
-                 finder=speech.find_microphone):
+                 finder=speech.find_microphone, asleep=False):
         super().__init__()
         self.finder = finder
         self.qt, self.cfg = qt, config.load()
@@ -126,8 +126,13 @@ class App(QObject):
         self.pointer = Cursor(self.bar)
         self.tray = ui.Tray(self)
         self.tray.show()
-        self.mode = "starting"  # starting, muted, listening, dictating, failed
-        self.resume_listening = False
+        self.mode = "starting"  # starting, muted, listening, dictating, finding, asleep, failed
+        self.resume_listening = self.resume_called = False
+        self.after_start = ""     # what to do once speech is running: "", checking, listening or dictating
+        self.checking = False     # the wake phrase may have been said; the speech engine is deciding
+        self.called = False       # the microphone was turned on by the phrase, so it turns off by itself
+        self.was_asleep = False
+        self.sound_at = self.spoke_at = 0.0
         self.event.connect(self._on_event)
         self.bar.mic.connect(self.toggle_mic)
         self.bar.dictate.connect(self.toggle_dictation)
@@ -139,13 +144,38 @@ class App(QObject):
         self.dictation = Dictation(self.agent.screen, lambda why: emit("refused", text=why), hands)
         self.engine = speech.Engine(self.cfg["speech_port"])
         self.listener: speech.Listener | None = None
-        self.mic: speech.Microphone | None = None
+        self.mic = self.make_mic(self._sound, self.cfg["microphone"])
+        self.phrase = (self.cfg["wake_phrase"] or "").strip()
+        self.bye = (self.cfg["bye_phrase"] or "").strip()
+        self.wake: wake.Wake | None = None
         self.tray.models.get(self.cfg["model"], self.tray.models["haiku"]).setChecked(True)
         self.linger = QTimer(self, singleShot=True, timeout=self._rest)
         self.meter = QTimer(self, interval=33, timeout=self._meter)
+        self.undecided = QTimer(self, singleShot=True, interval=8000, timeout=self._not_called)
+        self.put_away = QTimer(self, singleShot=True, interval=round(self.cfg["sleep_minutes"] * 60000), timeout=self._put_away)
+        self.watch = QTimer(self, interval=5000, timeout=self._keep_hearing)
+        self.watch.start()
+        self.bar.TIPS = {**self.bar.TIPS, "mic": f"Microphone ({self._keys_for('listen_hotkey')})"}
+        self.tray.wake.setEnabled(bool(self.phrase))
+        if self.cfg["wake"] and self.phrase:
+            self._make_wake()
+        self.tray.wake.setChecked(bool(self.wake))
+        keys(self.cfg, lambda e, text="": emit("key_" + e, text=text)).start()
+        if asleep and self.wake and self.cfg["microphone"]:
+            print("microphone:", self.cfg["microphone"], flush=True)
+            self.mode = "asleep"
+            self.agent.brain.rest()
+            self._doze()
+        else:
+            self.rouse()
+
+    def rouse(self, then: str = "") -> None:
+        """Load everything, from a fresh start or from sleep."""
+        self.mode, self.after_start = "starting", then
+        if then != "checking":  # a mistaken wake must not use any of their plan
+            self.agent.brain.get_ready() if then else self.agent.brain.wake_up()
         self.bar.set("starting", "Getting ready", "Loading the speech engine")
         self.bar.show()
-        keys(self.cfg, lambda e, text="": emit("key_" + e, text=text)).start()
         threading.Thread(target=self._start_speech, daemon=True).start()
 
     def _start_speech(self):
@@ -154,6 +184,8 @@ class App(QObject):
             self.engine.start()
         except Exception as e:
             return emit("failed", text=str(e))
+        if self.listener:  # it was only asleep
+            return emit("ready")
 
         def utterance(text, info):
             if info["dictating"]:
@@ -168,30 +200,145 @@ class App(QObject):
                 self.agent.stop()  # don't wait for the pause
             emit("live", text=text, dictating=dictating)
 
-        self.listener = speech.Listener(self.engine, self.cfg["pause_ms"], self.cfg["boost_words"], on_text=live,
+        self.listener = speech.Listener(self.engine, self.cfg["pause_ms"], self.cfg["boost_words"], self.phrase, self.bye, on_text=live,
                                         on_utterance=utterance, on_pause=self.agent.peek,
                                         on_nothing=lambda: emit("no_words"),
-                                        on_trouble=lambda: emit("trouble"), is_quick=self.agent.is_quick)
-        self.mic = self.make_mic(self.listener.feed, self.cfg["microphone"])
+                                        on_trouble=lambda: emit("trouble"), is_quick=self.agent.is_quick,
+                                        on_called=lambda: emit("called"), on_not_called=lambda: emit("not_called"),
+                                        on_bye=lambda: emit("goodbye"))
         print("microphone:", self.cfg["microphone"] or "not chosen yet", flush=True)
         emit("ready")
 
+    # ------------------------------------------------------------ the wake phrase
+
+    def _sound(self, pcm: bytes) -> None:
+        self.sound_at = time.monotonic()
+        if not (self.wake and self.wake.feed(pcm)) and self.listener:
+            self.listener.feed(pcm)
+
+    def _make_wake(self) -> None:
+        emit = lambda e, **d: self.event.emit(e, d)
+        self.wake = wake.Wake(self.phrase, lambda bye: emit("maybe", bye=bye),
+                              lambda why: emit("wake_broken", text=why), self.bye)
+
+    @property
+    def waiting(self) -> bool:
+        """The microphone is on, but only for the phrase."""
+        return bool(self.wake and self.wake.works and self.cfg["microphone"])
+
+    def _doze(self) -> None:
+        self.checking = False
+        if self.waiting:
+            self.wake.arm()
+            self.sound_at = time.monotonic()
+            try:
+                self.mic.start()
+            except Exception as e:  # _keep_hearing tries again
+                print("wake phrase: no microphone:", repr(e)[:200], flush=True)
+        else:
+            self.mic.stop()
+
+    def _keep_hearing(self) -> None:
+        """The microphone can go away for a while, after sleep or when a headset is unplugged."""
+        if self.mode in ("muted", "asleep") and self.waiting and not self.checking and time.monotonic() - self.sound_at > 5:
+            try:
+                self.mic.restart()
+                print("microphone: opened again", flush=True)
+            except Exception as e:
+                print("microphone: still gone:", repr(e)[:200], flush=True)
+            self.sound_at = time.monotonic() + 25  # not every five seconds all night
+
+    @property
+    def hidden(self) -> bool:
+        return self.mode == "asleep" or self.mode == "muted" and not self.bar.isVisible()
+
+    def _check(self, bye: bool = False) -> None:
+        """Let the speech engine decide. Until it agrees, the words are kept from everything else."""
+        self.checking = True
+        self.undecided.start()
+        self.wake.release(lambda frames: self.listener.check(frames, bye), self.listener.feed)
+
+    def _not_called(self) -> None:
+        self.undecided.stop()
+        if not self.checking:
+            return
+        print("wake phrase: it was something else", flush=True)
+        self.checking = False
+        self.listener.set_active(False)
+        if self.was_asleep:
+            self.sleep()
+        else:
+            self._doze()
+
+    def set_wake(self, on: bool) -> None:
+        self.cfg["wake"] = on
+        config.save({"wake": on})
+        if on and not self.wake:
+            self._make_wake()
+        elif not on and self.wake:
+            self.wake.close()
+            self.wake = None
+        self.tray.wake.setChecked(on)
+        if self.mode == "asleep" and not on:
+            self.rouse()  # otherwise nothing would wake it
+        elif self.mode == "muted":
+            self._mode("muted")
+
+    def goodbye(self) -> None:
+        """Hide until called. What it was doing stops too: nothing should happen on the PC with no bar to show it."""
+        if self.mode in ("starting", "failed", "finding", "asleep"):
+            return
+        self._mode("muted")
+        self.agent.stop()
+        self.agent.dismiss()
+        self.linger.stop()
+        self.pointer.clear()
+        self.panel.hide()
+        self.bar.hide()
+        self.put_away.start()
+
+    def _put_away(self) -> None:
+        if self.checking:
+            self.put_away.start()
+        elif self.hidden and self.waiting:
+            self.sleep()
+
+    def sleep(self) -> None:
+        """Put everything away except the ear for the phrase."""
+        if self.mode in ("starting", "failed", "finding", "asleep"):
+            return
+        if not self.waiting:
+            self.show_bar()
+            return self.bar.set("error", "I can't sleep yet", "I need a microphone, and the wake phrase turned on, to hear you")
+        self.goodbye()
+        self.put_away.stop()
+        print("mode: asleep", flush=True)
+        self.mode = "asleep"
+        self.engine.rest()
+        self.agent.brain.rest()
+
     # ------------------------------------------------------------ modes
 
-    def _mode(self, mode: str) -> None:
-        if self.mode in ("starting", "failed", "finding"):
+    def _mode(self, mode: str, called: bool = False) -> None:
+        if self.mode in ("starting", "failed", "finding", "asleep"):
             return
         print("mode:", mode, flush=True)
+        self.undecided.stop()
+        self.put_away.stop()
+        self.checking, self.called, self.spoke_at = False, called, time.monotonic()
         self.wordless = 0
         self.opened_at = time.monotonic()
         self.any_sound = False
         try:
             if mode == "muted":
                 self.listener.set_active(False)
-                self.mic.stop()
+                self._doze()
             else:
+                if self.wake:
+                    self.wake.disarm()
                 self.mic.start()
-                self.listener.set_active(True, mode == "dictating")
+                if not called:  # then it is already hearing them out
+                    self.listener.set_active(True, mode == "dictating")
         except Exception as e:
             self.mode = "muted"
             self.bar.live = False
@@ -205,6 +352,8 @@ class App(QObject):
         self._rest()
 
     def toggle_mic(self) -> None:
+        if self.mode == "asleep":
+            return self.rouse("listening")
         self.show_bar()
         if self.mode == "muted":
             self.agent.brain.get_ready()
@@ -219,9 +368,14 @@ class App(QObject):
 
     def find_mic(self, then: str = "listening") -> None:
         """Open every microphone, have them say something, and keep the one that understood it."""
+        if self.mode == "asleep":
+            return self.rouse("finding")
         if self.mode in ("starting", "failed", "finding"):
             return
         self._mode("muted")
+        if self.wake:
+            self.wake.disarm()
+        self.mic.stop()
         self.linger.stop()
         self.mode, self.after_finding, self.finding = "finding", then, threading.Event()
         self.bar.live = True
@@ -238,14 +392,19 @@ class App(QObject):
 
     def use_mic(self, name: str) -> None:
         self._mode("muted")
+        self.mic.stop()
         self.cfg["microphone"] = name
         config.save({"microphone": name})
-        self.mic = self.make_mic(self.listener.feed, name)
-        self.listener.boost_volume = speech.Booster()
+        self.mic = self.make_mic(self._sound, name)
+        if self.listener:
+            self.listener.boost_volume = speech.Booster()
+        if self.mode in ("muted", "asleep"):
+            self._doze()
 
     def _found(self, d: dict) -> None:
         self.mode, self.bar.live = "muted", False
         if d["cancelled"]:
+            self._doze()
             return self._rest()
         if d["name"]:
             self.use_mic(d["name"])
@@ -254,20 +413,25 @@ class App(QObject):
             self._mode("listening")
             self.bar.set("listening", "I can hear you", f"Using {d['name']}. Say what you want done")
             return
+        self._doze()
         loudest = max((v[0] for v in d["seen"].values()), default=-99)
         why = ("Every microphone is silent. Check for a mute key or switch, or plug in a headset" if loudest < -65 else
                "I heard sound but no words. Move closer to the microphone and try again")
         self.bar.set("error", "No microphone picked up your voice", why)
 
     def toggle_dictation(self) -> None:
+        if self.mode == "asleep":
+            return self.rouse("dictating")
         if self.mode in ("starting", "failed", "finding"):
             return
         if self.mode != "dictating" and not self.cfg["microphone"]:
             return self.find_mic("dictating")
         if self.mode == "dictating":
+            back = self.resume_called
             self._mode("listening" if self.resume_listening else "muted")
+            self.called = back and self.resume_listening
         else:
-            self.resume_listening = self.mode == "listening"
+            self.resume_listening, self.resume_called = self.mode == "listening", self.called
             self.dictation.begin()
             self._mode("dictating")
             self.show_bar()
@@ -296,10 +460,16 @@ class App(QObject):
             self._rest()
 
     def show_bar(self) -> None:
+        if self.mode == "asleep":
+            return self.rouse()
+        self.put_away.stop()
         self.bar.show()
 
     def quit(self) -> None:
         self._mode("muted")
+        if self.wake:
+            self.wake.close()
+        self.mic.stop()
         self.tray.hide()
         self.agent.close()
         self.engine.stop()
@@ -307,8 +477,13 @@ class App(QObject):
 
     # ------------------------------------------------------------ what the bar says
 
+    def _keys_for(self, setting: str) -> str:
+        return "+".join(k.strip().capitalize() for k in (self.cfg[setting] or "").split("+"))
+
     def _rest(self) -> None:
-        if self.agent.busy or self.mode in ("starting", "failed", "finding"):
+        waiting = f'waiting for "{self.phrase.title()}"' if self.waiting and self.mode in ("muted", "asleep") else ""
+        self.tray.setToolTip("Groundsoar" + (": " + waiting if waiting else ""))
+        if self.agent.busy or self.mode in ("starting", "failed", "finding", "asleep"):
             return
         if self.mode == "listening":
             if self.panel.isVisible():
@@ -318,11 +493,19 @@ class App(QObject):
         elif self.mode == "dictating":
             self.bar.set("dictating", "Dictating", "Tap Right Ctrl when you're finished")
         else:
-            self.bar.set("muted", "Microphone off", "Ctrl+Alt+Space to talk")
+            keys = self._keys_for("listen_hotkey")
+            if waiting:
+                self.bar.set("muted", f'Say "{self.phrase.title()}"', f"Or press {keys}" if keys else "Then what you want done")
+            else:
+                self.bar.set("muted", "Microphone off", f"{keys} to talk" if keys else "Press the microphone to talk")
 
     def _meter(self) -> None:
         self.bar.level = v = self.listener.vad.level if self.listener else 0.0
         self.any_sound = self.any_sound or v > 0.25
+        if self.agent.busy or self.panel.isVisible():
+            self.spoke_at = time.monotonic()
+        elif self.called and self.mode == "listening" and time.monotonic() - self.spoke_at > self.cfg["wake_seconds"]:
+            return self._mode("muted")
         if not self.any_sound and self.mode != "muted" and time.monotonic() - self.opened_at > 6:
             self.any_sound = True  # say it once
             if not self.agent.busy:
@@ -331,15 +514,53 @@ class App(QObject):
 
     def _on_event(self, e: str, d: dict) -> None:
         text, bar = d.get("text", ""), self.bar
+        if self.hidden and e not in ("maybe", "called", "not_called", "goodbye", "open", "key_mic", "key_dictate", "wake_broken", "trouble"):
+            return  # the last words of something that was put away
         if e == "ready":
             self.mode = "muted"
+            then, self.after_start = self.after_start, ""
+            if then == "checking" and self.wake:
+                return self._check()
+            self._doze()
             self._rest()
+            if then in ("listening", "dictating", "finding"):
+                {"listening": self.toggle_mic, "dictating": self.toggle_dictation, "finding": self.find_mic}[then]()
+        elif e == "maybe" and d["bye"] and self.hidden:
+            if self.wake:
+                self.wake.arm()
+        elif e == "goodbye":
+            print("wake phrase: goodbye", flush=True)
+            self.goodbye()
+        elif e == "maybe":
+            self.was_asleep = self.mode == "asleep"
+            if self.was_asleep:
+                self.rouse("checking")
+            elif self.mode == "muted" and self.wake:
+                self._check(d["bye"])
+        elif e == "called":
+            if self.checking:
+                print("wake phrase: heard", flush=True)
+                self.agent.brain.get_ready()
+                bar.show()
+                self._mode("listening", called=True)
+        elif e == "not_called":
+            self._not_called()
+        elif e == "open":  # Groundsoar was started again while it was running
+            self.show_bar()
+        elif e == "wake_broken":
+            self.tray.wake.setChecked(False)
+            if self.mode == "asleep":
+                self.rouse()
+            bar.set("error", f'I can\'t listen for "{self.phrase.title()}"', "Windows' English speech recogniser isn't available")
         elif e == "failed":
             self.mode = "failed"
+            if self.wake:
+                self.wake.disarm()
+            self.mic.stop()
             bar.set("error", "Speech isn't working", text)
         elif e == "live":
             if text:
-                self.wordless = 0
+                self.wordless, self.spoke_at = 0, time.monotonic()
             if not self.agent.busy and text:
                 self.linger.stop()
                 bar.set("dictating" if d["dictating"] else "listening", text)
@@ -364,6 +585,8 @@ class App(QObject):
             bar.used = d["key"]                # the bar says which one Auto chose
         elif e == "thinking":
             bar.set("thinking", self.request, "Looking at your screen")
+        elif e == "checking":
+            bar.set("thinking", text or "Checking that it worked")
         elif e == "acting":
             bar.set("acting", self.request, text)
             if d.get("at"):
@@ -427,13 +650,36 @@ class App(QObject):
 def main() -> int:
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateMutexW(None, False, "Groundsoar-single-instance")
-    if ctypes.get_last_error() == 183:
-        return 0  # already running
+    running = ctypes.get_last_error() == 183
+    k.CreateEventW.restype, k.CreateEventW.argtypes = W.HANDLE, [ctypes.c_void_p, W.BOOL, W.BOOL, W.LPCWSTR]
+    k.SetEvent.argtypes = [W.HANDLE]
+    opened = k.CreateEventW(None, False, False, "Groundsoar-open")
+    asleep, ask = "--asleep" in sys.argv, "--ask" in sys.argv
+    if ask and not win.starts_with_windows():
+        phrase = (config.load()["wake_phrase"] or "").title()
+        if win.ask("Groundsoar", f'Start Groundsoar whenever you sign in to Windows?\n\nIt stays hidden until you say "{phrase}". '
+                                 "To hear that, it keeps the microphone on. The sound stays on this PC."):
+            try:
+                win.start_with_windows(True)
+            except Exception as e:
+                win.ask("Groundsoar", f"Windows didn't let me set that up.\n\n{e}", question=False)
+    if running:
+        if ask or not asleep:
+            k.SetEvent(opened)  # it may be asleep, so have it show itself
+        return 0
     if sys.stdout is None or os.environ.get("GROUNDSOAR_LOG"):  # started without a console
         sys.stdout = sys.stderr = open(config.ROOT / "groundsoar.log", "w", encoding="utf-8", buffering=1)
     qt = QApplication(sys.argv)
     qt.setQuitOnLastWindowClosed(False)
-    app = App(qt)
+    app = App(qt, asleep=asleep)
+    if ask and app.mode == "asleep":
+        app.tray.showMessage("Groundsoar is on", f'Say "{app.phrase.title()}" and the bar appears.', ui.icon(True), 6000)
+
+    def wait_for_open():
+        k.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+        while k.WaitForSingleObject(opened, 0xFFFFFFFF) == 0:
+            app.event.emit("open", {})
+    threading.Thread(target=wait_for_open, daemon=True, name="open").start()
     code = qt.exec()
     app.engine.stop()
     return code

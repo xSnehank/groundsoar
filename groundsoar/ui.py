@@ -14,6 +14,7 @@ from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QFontMetricsF, QGuiAp
                            QTextDocument)
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
 
+from . import win
 from .glass import Backdrop, glass
 
 INK = QColor("#141615")       # smoked glass, and marks on bright buttons
@@ -753,6 +754,12 @@ class Tray(QSystemTrayIcon):
         self.mic = QAction("Turn microphone on", m, triggered=app.toggle_mic)
         self.show_bar = QAction("Show the bar", m, triggered=app.show_bar)
         m.addActions([self.mic, self.show_bar])
+        phrase = (app.cfg["wake_phrase"] or "").title()
+        self.wake = QAction(f'Listen for "{phrase}"', m, checkable=True, triggered=app.set_wake)
+        self.startup = QAction("Start with Windows", m, checkable=True, triggered=self._start_with_windows)
+        m.addActions([self.wake, self.startup, QAction(f'Sleep until "{phrase}"', m, triggered=app.sleep)])
+        m.aboutToShow.connect(lambda: self.startup.setChecked(win.starts_with_windows()))
+        m.addSeparator()
         self.mics = m.addMenu("Microphone")
         self.mics.aboutToShow.connect(lambda: self._list_mics(app))
         m.addSection("Claude model")
@@ -767,6 +774,13 @@ class Tray(QSystemTrayIcon):
         self.setContextMenu(m)
         self.setToolTip("Groundsoar")
         self.activated.connect(lambda why: app.show_bar() if why == self.ActivationReason.Trigger else None)
+
+    def _start_with_windows(self, on: bool) -> None:
+        try:
+            win.start_with_windows(on)
+        except Exception as e:
+            print("start with Windows:", repr(e)[:300], flush=True)
+            self.showMessage("Groundsoar", "Windows didn't let me change that")
 
     def _list_mics(self, app) -> None:
         from .speech import microphones

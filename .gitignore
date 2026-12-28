@@ -6,3 +6,6 @@ __pycache__/
 
 # Your own settings
 config.json
+
+# Built by Groundsoar.cmd
+Groundsoar.exe

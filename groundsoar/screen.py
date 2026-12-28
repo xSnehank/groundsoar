@@ -220,9 +220,30 @@ class Screen:
                     (time.perf_counter() - t0) * 1000)
 
     def _thumb(self, hwnd):
-        raw = self._sct.grab(self._monitor(hwnd))
+        m = self._monitor(hwnd)
+        raw = self._sct.grab(m)
         a = np.frombuffer(raw.bgra, np.uint8).reshape(raw.height, raw.width, 4)
         return a[::12, ::12, 1].astype(np.int16)
+
+    def _fine(self):
+        m = self._monitor(win.foreground())
+        raw = self._sct.grab(m)
+        return np.frombuffer(raw.bgra, np.uint8).reshape(raw.height, raw.width, 4)[::4, ::4, 1].astype(np.int16)
+
+    def glance(self):
+        """A rough picture, only for noticing whether anything changes. It never leaves this PC."""
+        try:
+            return self._shot_pool.submit(self._fine).result(2)
+        except Exception as e:
+            print("screen:", repr(e)[:200])
+            return None
+
+    def changed(self, before) -> bool:
+        """True when more than a blinking cursor is different. Our own bar and pointer are not in the picture."""
+        now = self.glance()
+        if before is None or now is None or before.shape != now.shape:
+            return True
+        return int((np.abs(now - before) > 12).sum()) > 40
 
     def settle(self, limit=1.2, cancelled=lambda: False) -> None:
         """Wait until the screen stops changing, so the next look isn't of a half-drawn page."""

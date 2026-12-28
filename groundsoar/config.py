@@ -11,9 +11,14 @@ DEFAULTS = {
     "model": "auto",               # auto picks for each request; or always haiku, sonnet or opus
     "bar": None,                   # where the bar was last dragged to
     "microphone": None,            # None = Windows default, or part of a device name
-    "listen_hotkey": "ctrl+alt+space",
+    "listen_hotkey": "ctrl+shift+o",
     "dictate_hotkey": "ctrl+alt+d",
     "dictate_tap_key": "right ctrl",  # tap to start or stop dictation; null to turn off
+    "wake": True,                  # listen for the phrase below while the microphone is off
+    "wake_phrase": "hey stella",
+    "bye_phrase": "goodbye stella",  # hides the bar
+    "sleep_minutes": 5,            # after goodbye, also free the memory it uses. Until then it wakes faster
+    "wake_seconds": 30,            # after being called, turn the microphone off when it has been quiet this long
     "wake_word": None,             # e.g. "computer": ignore speech that doesn't start with it
     "pause_ms": 500,               # silence that ends a request
     "speech_port": 0,              # 0 = any free port

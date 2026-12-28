@@ -15,7 +15,7 @@ import urllib.request
 import numpy as np
 import websockets
 
-from . import config
+from . import config, wake
 
 RATE = 16000
 FRAME = 320  # 20 ms
@@ -85,6 +85,10 @@ class Engine:
 
     def stop(self) -> None:
         self.closed = True
+        self._kill()
+
+    def rest(self) -> None:
+        """Free the memory it uses. The next connection starts it again."""
         self._kill()
 
     def _kill(self) -> None:
@@ -190,9 +194,9 @@ class Listener:
     is_quick(text)             True when text is already a complete local command
     """
 
-    def __init__(self, engine: Engine, pause_ms=500, boost=(), on_text=None, on_utterance=None,
+    def __init__(self, engine: Engine, pause_ms=500, boost=(), phrase="", bye="", on_text=None, on_utterance=None,
                  on_speech=None, on_pause=None, on_nothing=None, on_trouble=None,
-                 is_quick=lambda t: False):
+                 on_called=None, on_not_called=None, on_bye=None, is_quick=lambda t: False):
         self.engine, self.pause, self.boost = engine, pause_ms / 1000, list(boost)
         self.on_text = on_text or (lambda *a: None)
         self.on_utterance = on_utterance or (lambda *a: None)
@@ -200,6 +204,13 @@ class Listener:
         self.on_pause = on_pause or (lambda: None)  # probably finished; a good time to look at the screen
         self.on_nothing = on_nothing or (lambda: None)  # there was sound, but no words in it
         self.on_trouble = on_trouble or (lambda: None)  # the speech engine keeps refusing us
+        self.on_called = on_called or (lambda: None)          # it really was the phrase
+        self.on_not_called = on_not_called or (lambda: None)  # it only sounded like it
+        self.on_bye = on_bye or (lambda: None)                # they said goodbye, and nothing else
+        self.phrase = phrase     # taken off the front of whatever is said
+        self.bye = bye
+        self.expect_bye = False
+        self.gate = False        # while True, words are kept back until the phrase is among them
         self.boost_volume = Booster()
         self.is_quick = is_quick
         self.active = False       # nothing is heard, kept or sent unless this is True
@@ -210,12 +221,19 @@ class Listener:
         threading.Thread(target=self._run, daemon=True, name="listener").start()
 
     # called from the audio thread
-    def feed(self, pcm: bytes) -> None:
+    def feed(self, pcm: bytes, at: float | None = None) -> None:
         if self.active:
-            self.loop.call_soon_threadsafe(self.frames.put_nowait, (pcm, time.perf_counter()))
+            self.loop.call_soon_threadsafe(self.frames.put_nowait, (pcm, at or time.perf_counter()))
 
-    def set_active(self, on: bool, dictating: bool = False) -> None:
-        self.active, self.dictating = on, dictating
+    def check(self, frames: list[bytes], bye: bool = False) -> None:
+        """Listen for the phrase. frames, already heard, tell how loud this person is."""
+        if frames:
+            self.boost_volume.speech = float(np.percentile([loudness(np.frombuffer(f, np.int16)) for f in frames], 90))
+        self.expect_bye = bye
+        self.set_active(True, gate=True)
+
+    def set_active(self, on: bool, dictating: bool = False, gate: bool = False) -> None:
+        self.active, self.dictating, self.gate = on, dictating, gate
         self.loop.call_soon_threadsafe(self.frames.put_nowait, (None, time.perf_counter()))
 
     def _run(self) -> None:
@@ -279,15 +297,18 @@ class Listener:
                 utt = await self._send(utt, pcm, at, speech)
                 if speech:
                     utt.hinted = False
-                elif not utt.hinted and utt.text and at - utt.last_voice_at > 0.14:
+                elif not utt.hinted and utt.text and not utt.gate and at - utt.last_voice_at > 0.14:
                     utt.hinted = True
                     self.on_pause()
                 if utt.over(at):
                     # A complete local command can go now. Anything else waits about 0.1 s for the engine to
                     # close the audio, because a soft last word ("send it") only appears then.
-                    if self.is_quick(utt.text):
-                        utt.deliver()
-                    asyncio.ensure_future(self._finish(utt))
+                    if utt.gate:
+                        await self._finish(utt)  # what follows is only for us if this was the phrase
+                    else:
+                        if utt.quick:
+                            utt.deliver()
+                        asyncio.ensure_future(self._finish(utt))
                     utt = None
         finally:
             spare.cancel()
@@ -316,6 +337,7 @@ class Listener:
 class _Utterance:
     def __init__(self, ws, owner: Listener, dictating: bool):
         self.ws, self.owner, self.dictating = ws, owner, dictating
+        self.gate, self.called = owner.gate and not dictating, False
         self.text = ""
         self.sent = 0.0
         self.loudest = -99.0
@@ -357,7 +379,37 @@ class _Utterance:
         if len(text) > len(self.text) and not self.delivered:
             self.text, self.last_text_at = text, time.perf_counter()
             self.heard.clear()
-            self.owner.on_text(text, self.dictating)
+            if self._let_in(len(text.split()) > 7):
+                self.owner.on_text(self.said, self.dictating)
+
+    def _let_in(self, last_chance: bool) -> bool:
+        phrase = self.owner.phrase
+        if self.gate and (wake.after(phrase, self.text, 3) is not None or last_chance
+                          and not self.owner.expect_bye and wake.only_name(phrase, self.text)):
+            self.gate = self.owner.gate = False
+            self.called = True
+            self.owner.on_called()
+        elif self.gate and last_chance:
+            self.delivered = True  # not a request: the words go nowhere
+            self.owner.on_bye() if wake.is_bye(self.owner.bye, self.text) else self.owner.on_not_called()
+        return not self.gate
+
+    @property
+    def farewell(self) -> bool:
+        return not self.dictating and wake.is_bye(self.owner.bye, self.said)
+
+    @property
+    def quick(self) -> bool:
+        return not self.gate and (self.farewell or self.owner.is_quick(self.said))
+
+    @property
+    def said(self) -> str:
+        """The words without the phrase in front."""
+        text = self.text.strip()
+        if self.dictating or not self.owner.phrase:
+            return text
+        rest = wake.after(self.owner.phrase, text, 3 if self.called else 0)
+        return text if rest is None else rest
 
     async def send(self, pcm: bytes, at: float, speech: bool) -> None:
         if not self.text:
@@ -383,20 +435,22 @@ class _Utterance:
         # Steady background sound can hide the pause, so also stop when no words arrive.
         if now - self.last_text_at > 1.8:
             return True
-        if self.owner.is_quick(t):
+        if self.quick:
             return quiet > 0.22 and self.settled
         need = self.owner.pause + (0.7 if UNFINISHED.search(t) else 0.0)
         return quiet > need
 
     def deliver(self) -> None:
-        if not self.delivered:
+        if not self.delivered and self._let_in(True):
             self.delivered = True
             # Never the words themselves, only enough to see where a request got lost.
             print(f"speech: {self.sent:.1f}s, loudest {self.loudest:.0f} dB, boosted {self.owner.boost_volume.gain:.0f} dB, "
                   f"{len(self.text.split())} words{', dictating' if self.dictating else ''}", flush=True)
             if not self.text.strip() and self.speech_end > 0.6:
                 self.owner.on_nothing()
-            self.owner.on_utterance(self.text.strip(), {
+            if self.farewell:
+                return self.owner.on_bye()
+            self.owner.on_utterance(self.said, {
                 "dictating": self.dictating, "voice_end": self.last_voice_at,
                 "delivered": time.perf_counter()})
 
@@ -411,7 +465,7 @@ class _Utterance:
 
 
 class Microphone:
-    """Open only while listening, so Windows' microphone light is truthful."""
+    """Open only while listening, if only for the wake phrase, so Windows' microphone light is truthful."""
 
     def __init__(self, sink, device=None):
         self.sink, self.device, self.stream = sink, device, None
@@ -445,9 +499,20 @@ class Microphone:
 
     def stop(self) -> None:
         if self.stream:
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
+            stream, self.stream = self.stream, None
+            stream.stop()
+            stream.close()
+
+    def restart(self) -> None:
+        """Open it afresh, noticing microphones that came or went."""
+        import sounddevice as sd
+        try:
+            self.stop()
+        except sd.PortAudioError:
+            pass  # it was already gone
+        sd._terminate()
+        sd._initialize()
+        self.start()
 
 
 def microphones() -> list[tuple[int, str]]:
