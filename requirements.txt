@@ -6,5 +6,7 @@ pillow==13.0.0
 pycparser==3.12
 PySide6_Essentials==6.12.1
 shiboken6==6.12.1
+sherpa-onnx==2.0.4
+sherpa-onnx-core==2.0.4
 sounddevice==0.5.6
 websockets==17.4

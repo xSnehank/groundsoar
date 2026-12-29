@@ -15,6 +15,7 @@ from .screen import Screen, View
 MEDIA_KEYS = {"volumeup", "volumedown", "volumemute", "playpause", "nexttrack", "prevtrack"}
 SHOWS = {"click", "type", "key", "scroll", "drag", "open", "focus"}  # what should leave a mark on the screen
 ENDS = {"answer", "done", "ask", "ignore", "harder", "stuck"}
+ADMIN = "runs as administrator"
 TRIES = 3  # goes at a task that turns out not to have worked, before owning up
 
 
@@ -47,6 +48,7 @@ class Agent:
         self._cancel = threading.Event()
         self._steer: str | None = None
         self._answer: bool | None = None
+        self._yes: dict = {}               # what they said yes to during this request
         self._proving = False               # a simple command is done; only making sure that it worked
         self._acted_at = 0.0
         self._waiting = threading.Event()   # a yes/no question is on screen
@@ -186,6 +188,7 @@ class Agent:
         with self._lock:
             self._mine = self._unwanted = False
             self._cancel.clear()
+        self._yes.clear()
         quick, tried = self._local(text), ""
         if quick:
             if quick["a"] == "dictate":
@@ -267,7 +270,7 @@ class Agent:
                     msg, picture = f'You are the stronger model now. Deal with the request yourself: "{original}"', None
                     continue                    # it has already seen this screen
                 final = None
-            declined = declined or any("they said no" in r for r in results)
+            declined = declined or any("they said no" in r or ADMIN in r for r in results)
             if checked and shows and self._steer is None:
                 tries += 1
                 print(f"check: it hadn't worked, tried again ({tries})", flush=True)
@@ -279,6 +282,7 @@ class Agent:
                 msg = (f'Done so far: {"; ".join(results) or "nothing"}.\nWhile you were working they said: "{said}". '
                        "Follow this now; it changes or adds to the request.")
                 tries, pushed, declined = 0, False, False
+                self._yes.clear()
                 original += f'; then "{said}"'
                 self._use(router.stronger(self.brain.want, router.pick(said)) if self.brain.auto else "")
             elif final is not None and final["a"] == "stuck" and acted and tries < 2 and not pushed and not declined:
@@ -440,6 +444,10 @@ class Agent:
         if a not in ("open", "focus") and not media:
             if exe in (x.lower() for x in self.cfg.get("hands_off_apps", [])) or self.hands.game_in_front():
                 raise Failed(f"{window or exe} is a hands-off app, so I can't click or type in it")
+        there = self.hands.root_at(*at) if at else fg
+        if a not in ("open", "focus", "hover") and not media and self.hands.out_of_reach(there):
+            raise Failed(f"{self.hands.title(there) or 'that window'} {ADMIN}, so Windows ignores every click and key from here. They have to do it "
+                         "themselves: finish with stuck and tell them so")
         if at:
             self.emit("aim", at=at)
         target, secret, own, focus, unknown = "", False, False, None, False
@@ -451,7 +459,9 @@ class Agent:
                 root = self.hands.root_at(*p)
                 own = own or self.hands.pid_of(root) == os.getpid()
                 exe = self.hands.exe_of(root) if self.hands.exe_of(root) in safety.OFF_LIMITS else exe
-                found = self.screen.name_at(*p)
+                found = self.screen.name_at(*p) or self.screen.name_at(*p)  # a slow app may only need a moment
+                if found is None and not index and (e := el or view.under(*p)) and e.name:
+                    found = e.name, e.password           # it was in the list a moment ago
                 unknown = unknown or found is None
                 if found:
                     target, secret = " / ".join(x for x in (target, found[0]) if x), secret or found[1]
@@ -468,14 +478,21 @@ class Agent:
         if v.kind == safety.REFUSE:
             raise Failed(f"not allowed. {v.why}")
         if v.kind == safety.ASK:
-            if not self._confirm(v.why, at, rect):
-                raise Failed("they said no")
+            key = v.sort.lower(), self.hands.exe_of(there) if there else ""
+            if not self._already(key, v):
+                again = key in self._yes
+                self._yes.pop(key, None)
+                if not self._confirm(v.why + (". It may have worked the first time" if again else ""), at, rect):
+                    raise Failed("they said no")
+                self._yes[key] = [0, None, None]
             if a not in ("open", "focus") and self.hands.foreground() != fg:
                 h_ok = fg and self.hands.focus(fg)
                 if not h_ok:
                     raise Failed("a different window came to the front while waiting; look again")
 
         self._check()
+        if v.kind == safety.ASK:
+            self._yes[key] = [self._yes[key][0] + 1, self.screen.glance(), at]
         self.emit("acting", text=label(act, view), at=at, rect=rect, how=a)
         if a == "click":
             h.click(*at, button=str(act.get("button", "left")), count=int(act.get("n", 1)))
@@ -508,6 +525,15 @@ class Agent:
         self._acted_at = time.monotonic()
         time.sleep(0.03)
         return None
+
+    def _already(self, key: tuple, v) -> bool:
+        """Does an earlier yes cover this? It does for another go at the same thing, unless that could do it twice."""
+        if key not in self._yes:
+            return False
+        times, picture, at = self._yes[key]
+        if times == 0 or v.sort == "unknown":
+            return True
+        return times <= TRIES and not (v.sort in safety.ONCE and self.screen.changed(picture, at))
 
     def _confirm(self, why: str, at, rect=None) -> bool:
         self._answer = None

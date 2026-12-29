@@ -551,7 +551,7 @@ class App(QObject):
             self.tray.wake.setChecked(False)
             if self.mode == "asleep":
                 self.rouse()
-            bar.set("error", f'I can\'t listen for "{self.phrase.title()}"', "Windows' English speech recogniser isn't available")
+            bar.set("error", f'I can\'t listen for "{self.phrase.title()}"', text or "See groundsoar.log")
         elif e == "failed":
             self.mode = "failed"
             if self.wake:

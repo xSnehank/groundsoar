@@ -300,6 +300,40 @@ def foreground():
     return user32.GetForegroundWindow()
 
 
+def _integrity(pid: int) -> int | None:
+    """How trusted Windows holds a program to be. None when it won't say, which it does for those above us."""
+    k, a = C.WinDLL("kernel32", use_last_error=True), C.WinDLL("advapi32", use_last_error=True)
+    k.OpenProcess.restype, k.OpenProcess.argtypes, k.CloseHandle.argtypes = W.HANDLE, [W.DWORD, W.BOOL, W.DWORD], [W.HANDLE]
+    a.OpenProcessToken.argtypes = [W.HANDLE, W.DWORD, C.POINTER(W.HANDLE)]
+    a.GetTokenInformation.argtypes = [W.HANDLE, C.c_int, C.c_void_p, W.DWORD, C.POINTER(W.DWORD)]
+    a.GetSidSubAuthorityCount.restype, a.GetSidSubAuthorityCount.argtypes = C.POINTER(C.c_ubyte), [C.c_void_p]
+    a.GetSidSubAuthority.restype, a.GetSidSubAuthority.argtypes = C.POINTER(W.DWORD), [C.c_void_p, W.DWORD]
+    process, token, size, buf = k.OpenProcess(0x1000, False, pid), W.HANDLE(), W.DWORD(), C.create_string_buffer(128)
+    if not process:
+        return None
+    try:
+        if not a.OpenProcessToken(process, 8, C.byref(token)):
+            return None
+        try:
+            if not a.GetTokenInformation(token, 25, buf, 128, C.byref(size)):
+                return None
+            sid = C.cast(buf, C.POINTER(C.c_void_p))[0]
+            return a.GetSidSubAuthority(sid, a.GetSidSubAuthorityCount(sid)[0] - 1)[0]
+        finally:
+            k.CloseHandle(token)
+    finally:
+        k.CloseHandle(process)
+
+
+def out_of_reach(hwnd) -> bool:
+    """True for a program running as administrator. Windows silently drops our clicks and keys there."""
+    pid = pid_of(hwnd) if hwnd else 0
+    if not pid or pid == os.getpid():
+        return False
+    theirs, ours = _integrity(pid), _integrity(os.getpid())
+    return ours is not None and (theirs is None or theirs > ours)
+
+
 def root_at(x: int, y: int):
     return user32.GetAncestor(user32.WindowFromPoint(W.POINT(int(x), int(y))), 2)
 

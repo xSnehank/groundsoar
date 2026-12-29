@@ -9,6 +9,7 @@ class Desk:
     """A tiny mail app and a web page, with just enough behaviour to follow."""
     def __init__(self, scene, flaky=0):
         self.scene, self.body, self.log, self.focus_name = scene, "", [], ""
+        self.admin = self.unreadable = False      # a window we may not touch; one that won't say what is in it
         self.flaky, self.dark, self.windows, self.copied = flaky, False, [7], 0   # flaky: clicks, keys and opens that do nothing at first
     def fails(self): self.flaky -= 1; return self.flaky >= 0
     def controls(self):
@@ -36,6 +37,7 @@ class Hands:
     def exe_of(s, h): return "app.exe"
     def pid_of(s, h): return -1
     def root_at(s, x, y): return 7
+    def out_of_reach(s, h): return s.d.admin
     def game_in_front(s): return False
     def focus(s, h): return True
     def cursor(s): return s.last_agent_pos or (0, 0)
@@ -43,7 +45,7 @@ class Hands:
     def move(s, x, y): c = s.hit(x, y); s.last_agent_pos = (x, y); s.d.log.append(("hover", c and c[1]))
     def click(s, x, y, button="left", count=1):
         c = s.hit(x, y); s.d.log.append(("click", c and c[1]))
-        if s.d.scene == "settings" and s.d.fails(): return
+        if (s.d.scene == "settings" or c and c[1] == "Send") and s.d.fails(): s.d.log.append(("nothing", c and c[1])); return
         if c and "Dark" in c[1]: s.d.dark = not s.d.dark
         if c and c[1] == "Archive": s.d.scene = "archived"
         if c and c[0] == "field": s.d.focus_name = c[1]
@@ -74,8 +76,10 @@ class FakeScreen:
         b = io.BytesIO(); im.save(b, "JPEG", quality=70)
         return View(base64.b64encode(b.getvalue()).decode(), im.size, (0, 0), 1.0, 7, s.h.title(7), "app.exe", els, [])
     def glance(s): return (s.d.scene, s.d.body, s.d.dark, tuple(s.d.windows))
-    def changed(s, before): return before != s.glance()
-    def name_at(s, x, y): c = s.h.hit(x, y); return (c[1] if c else "", bool(c and c[1] == "Password"))
+    def changed(s, before, apart_from=None): return before != s.glance()
+    def name_at(s, x, y):
+        if s.d.unreadable: return None
+        c = s.h.hit(x, y); return (c[1] if c else "", bool(c and c[1] == "Password"))
     def focused(s): return s.d.focus_name, s.d.focus_name == "Password", "field"
     def settle(s, *a, **k): time.sleep(0.1)
 

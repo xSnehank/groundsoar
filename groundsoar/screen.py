@@ -61,6 +61,11 @@ class View:
     def element(self, i) -> Element | None:
         return next((e for e in self.elements if e.id == i), None)
 
+    def under(self, x: int, y: int) -> Element | None:
+        """The smallest listed control at a place on the screen."""
+        hit = [e for e in self.elements if e.rect[0] <= x < e.rect[2] and e.rect[1] <= y < e.rect[3]]
+        return min(hit, key=lambda e: (e.rect[2] - e.rect[0]) * (e.rect[3] - e.rect[1]), default=None)
+
     def describe(self) -> str:
         lines = [f'Front window: "{self.title}" ({self.exe})',
                  "Other windows: " + ("; ".join(self.windows) or "none"),
@@ -238,12 +243,18 @@ class Screen:
             print("screen:", repr(e)[:200])
             return None
 
-    def changed(self, before) -> bool:
+    def changed(self, before, apart_from: tuple[int, int] | None = None) -> bool:
         """True when more than a blinking cursor is different. Our own bar and pointer are not in the picture."""
         now = self.glance()
         if before is None or now is None or before.shape != now.shape:
             return True
-        return int((np.abs(now - before) > 12).sum()) > 40
+        diff = np.abs(now - before) > 12
+        if apart_from:  # a button lights up when the mouse is on it
+            hwnd = win.foreground()
+            m = self._shot_pool.submit(self._monitor, hwnd).result(2)
+            x, y = (apart_from[0] - m["left"]) // 4, (apart_from[1] - m["top"]) // 4
+            diff[max(0, y - 12):max(0, y + 12), max(0, x - 36):max(0, x + 36)] = False
+        return int(diff.sum()) > 40
 
     def settle(self, limit=1.2, cancelled=lambda: False) -> None:
         """Wait until the screen stops changing, so the next look isn't of a half-drawn page."""

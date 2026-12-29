@@ -36,7 +36,7 @@ to the processor by itself.
 
 Download this repository with Code > Download ZIP, or `git clone https://github.com/xSnehank/groundsoar.git`.
 
-Two parts aren't in this repository:
+Three parts aren't in this repository:
 
 1. Download the speech engine, `nemo-speech-0.4.0-windows-x86_64-cpu.zip` (7 MB), from
    [NVIDIA's releases](https://github.com/NVIDIA/NeMo-Speech.cpp/releases/tag/v0.4.0) and put the files from its `bin` folder in
@@ -46,6 +46,11 @@ Two parts aren't in this repository:
    same place. It uses the card when it is on, and the processor when it is off.
 2. Download `nemotron-speech-streaming-en-0.6b.q8_0.gguf` from
    [NVIDIA's model page](https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b/tree/main) into `runtime\models`.
+3. For "Hey Stella", download `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2` (18 MB) from
+   [sherpa-onnx's models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models) and put the files from the folder inside it in
+   `runtime\wake`, so that `runtime\wake\tokens.txt` exists.
+
+If you are updating from an earlier version, also run `.venv\Scripts\python -m pip install -r requirements.txt` once.
 
 ## Use it
 
@@ -88,7 +93,7 @@ Keep `Groundsoar.exe` in this folder, because it starts the program from here. F
 Double-clicking it while Groundsoar is running shows the bar. Right-click the icon near the clock to turn **Start with Windows** or
 **Listen for "Hey Stella"** off, to put it to sleep at once, or to quit. After Quit nothing is left running to hear you.
 
-Loud background noise can hide the phrase, and anyone near the microphone can say it. A small recogniser that is part of Windows listens for it,
+Loud music, a fan or a lot of echo can hide the phrase, and anyone near the microphone can say it. A small model made only for wake phrases listens for it,
 and the speech engine then checks it. If it was something else, the words go nowhere, though the bar may show for a moment.
 
 ### It checks its own work
@@ -136,6 +141,9 @@ then keeps the one that understood you. To redo that, right-click the tray icon 
 
 These rules are in `groundsoar/safety.py`, outside the AI's control:
 
+- Asks once: your yes also covers trying the same step again if it didn't work. Sending, paying and deleting are asked about again if the
+  screen changed after the first try, because it may have worked.
+- Programs that run as administrator ignore clicks and keys from Groundsoar. It tells you so instead of trying.
 - Asks first: send, post, pay, buy, delete, install, submit, accept, sign out and similar buttons; Enter in chat
   boxes and terminals; the Delete key.
 - Never: typing into password, card or code fields, or using security windows.
@@ -181,7 +189,7 @@ use API keys, so don't resell this or run it for other people on your plan.
 
 ## License
 
-Groundsoar is under the MIT License. The speech engine is Apache 2.0, and the speech model is under the NVIDIA Open Model License.
+Groundsoar is under the MIT License. The speech engine, sherpa-onnx and its wake phrase model are Apache 2.0, and the speech model is under the NVIDIA Open Model License.
 
 Groundsoar is an independent project. It isn't made or endorsed by OpenAI, Anthropic or NVIDIA. ChatGPT, Skydive, Codex and Claude belong to their owners.
 

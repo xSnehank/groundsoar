@@ -143,7 +143,8 @@ class Booster:
     """Brings quiet speech up to a normal level. The recogniser drops soft words otherwise."""
     TARGET, MOST = -20.0, 36.0
 
-    def __init__(self):
+    def __init__(self, target: float = TARGET, least: float = 0.0):
+        self.target, self.least = target, least  # least below 0: loud speech is turned down too
         self.speech = None  # running loudness of this person on this microphone
         self.gain = 0.0
 
@@ -153,9 +154,9 @@ class Booster:
         if speech and db > -75:
             # Rise at once, so a sudden loud word isn't distorted; forget slowly.
             self.speech = db if self.speech is None or db > self.speech else self.speech + (db - self.speech) * 0.01
-        want = 0.0 if self.speech is None else min(self.MOST, max(0.0, self.TARGET - self.speech))
+        want = 0.0 if self.speech is None else min(self.MOST, max(self.least, self.target - self.speech))
         self.gain += (want - self.gain) * (1.0 if want < self.gain else 0.25)
-        if self.gain < 0.5:
+        if abs(self.gain) < 0.5:
             return pcm
         return np.clip(x * 10 ** (self.gain / 20), -32768, 32767).astype(np.int16).tobytes()
 
@@ -300,7 +301,10 @@ class Listener:
                 elif not utt.hinted and utt.text and not utt.gate and at - utt.last_voice_at > 0.14:
                     utt.hinted = True
                     self.on_pause()
-                if utt.over(at):
+                if utt.over(at) and utt.gate and not utt.text and utt.speech_end < 0.3:
+                    asyncio.ensure_future(utt.drop())  # a click just before the phrase. Keep waiting for it
+                    utt = None
+                elif utt.over(at):
                     # A complete local command can go now. Anything else waits about 0.1 s for the engine to
                     # close the audio, because a soft last word ("send it") only appears then.
                     if utt.gate:
@@ -385,7 +389,7 @@ class _Utterance:
     def _let_in(self, last_chance: bool) -> bool:
         phrase = self.owner.phrase
         if self.gate and (wake.after(phrase, self.text, 3) is not None or last_chance
-                          and not self.owner.expect_bye and wake.only_name(phrase, self.text)):
+                          and not self.owner.expect_bye and wake.nearly(phrase, self.text) is not None):
             self.gate = self.owner.gate = False
             self.called = True
             self.owner.on_called()
@@ -409,6 +413,8 @@ class _Utterance:
         if self.dictating or not self.owner.phrase:
             return text
         rest = wake.after(self.owner.phrase, text, 3 if self.called else 0)
+        if rest is None and self.called:
+            rest = wake.nearly(self.owner.phrase, text)
         return text if rest is None else rest
 
     async def send(self, pcm: bytes, at: float, speech: bool) -> None:
@@ -453,6 +459,10 @@ class _Utterance:
             self.owner.on_utterance(self.said, {
                 "dictating": self.dictating, "voice_end": self.last_voice_at,
                 "delivered": time.perf_counter()})
+
+    async def drop(self) -> None:
+        self.reader.cancel()
+        await self.ws.close()
 
     async def finish(self) -> None:
         try:

@@ -18,8 +18,8 @@ class FakeBrain(B.Brain):
 class Check(unittest.TestCase):
     say_yes = True
 
-    def run_it(self, say, script, scene="settings", flaky=0, then=None):
-        self.ev, done, d = [], threading.Event(), Desk(scene, flaky); h = Hands(d); b = FakeBrain(script); b.desk = d
+    def run_it(self, say, script, scene="settings", flaky=0, then=None, **desk):
+        self.ev, done, d = [], threading.Event(), Desk(scene, flaky); vars(d).update(desk); h = Hands(d); b = FakeBrain(script); b.desk = self.desk = d
         def emit(e, **k):
             self.ev.append((e, k))
             if e == "confirm": self.agent.answer(self.say_yes)
@@ -31,6 +31,41 @@ class Check(unittest.TestCase):
         return b, d, self.ev[-1][0], self.ev[-1][1].get("text")
 
     def clicks(self, d): return [x[1] for x in d.log if x[0] == "click"]
+
+    def asked(self): return [k["text"] for e, k in self.ev if e == "confirm"]
+
+    def test_one_yes_covers_trying_again(self):
+        send = lambda n, on: [{"a": "click", "id": 2}, {"a": "done"}] if self.desk.scene != "sent" else [{"a": "done"}]
+        b, d, end, _ = self.run_it("send it", send, "reply", flaky=2)
+        self.assertEqual((d.scene, self.asked(), self.clicks(d)), ("sent", ['Click "Send"'], ["Send"] * 3))
+        other = lambda n, on: [{"a": "click", "id": 2}, {"a": "done"}] if n == 1 else [{"a": "key", "keys": "ctrl+enter"}, {"a": "done"}] if n == 2 else [{"a": "done"}]
+        b, d, end, _ = self.run_it("send it", other, "reply", flaky=1)
+        self.assertEqual((d.scene, self.asked()), ("sent", ['Click "Send"']))                 # another way to the same thing
+
+    def test_asks_again_when_it_may_have_worked(self):
+        def script(n, on):
+            if n == 2: self.desk.body += "something appeared"
+            return [{"a": "click", "id": 2}, {"a": "done"}] if n < 3 else [{"a": "done"}]
+        b, d, end, _ = self.run_it("send it", script, "reply", flaky=1)
+        self.assertEqual(self.asked(), ['Click "Send"', 'Click "Send". It may have worked the first time'])
+
+    def test_a_yes_is_only_for_that_thing_and_that_request(self):
+        script = lambda n, on: [{"a": "click", "id": 1, "risk": "This sends it"}, {"a": "click", "id": 2, "risk": "This deletes everything"}, {"a": "done"}] if n == 1 else [{"a": "done"}]
+        self.run_it("do both", script); self.assertEqual(self.asked(), ["This sends it", "This deletes everything"])
+        self.run_it("do both", script); self.assertEqual(len(self.asked()), 2)
+
+    def test_a_window_that_wont_say_what_is_in_it(self):
+        nameless = lambda n, on: [{"a": "click", "x": 700, "y": 500}, {"a": "done"}] if n < 4 else [{"a": "done"}]
+        self.run_it("click there", nameless, unreadable=True); self.assertEqual(self.asked(), ["Click something I can't identify"])
+        self.run_it("turn on dark mode", lambda n, on: [CLICK, DONE] if n == 1 else [DONE], unreadable=True)
+        self.assertEqual(self.asked(), [])                                                   # its name was in the list
+        self.run_it("send it", lambda n, on: [{"a": "click", "x": 100, "y": 660}, {"a": "done"}] if n == 1 else [{"a": "done"}], "reply", unreadable=True)
+        self.assertEqual(self.asked(), ['Click "Send"'])
+
+    def test_an_administrator_window_is_not_asked_about(self):
+        script = lambda n, on: [{"a": "click", "id": 1, "risk": "This changes a setting"}] if n == 1 else [{"a": "stuck", "text": "It runs as administrator"}]
+        b, d, end, text = self.run_it("turn on dark mode", script, admin=True)
+        self.assertEqual((self.asked(), self.clicks(d), len(b.asked), end), ([], [], 2, "error")); self.assertIn("runs as administrator, so Windows ignores", b.asked[1])
 
     def test_a_task_is_looked_at_once_more(self):
         b, d, end, text = self.run_it("turn on dark mode", lambda n, on: [CLICK, DONE] if n == 1 else [DONE])
